@@ -1,26 +1,8 @@
-CC      := gcc
-TARGET  := notepad.exe
-SRC     := notepad.c
-OBJ     := $(SRC:.c=.o)
-
-CFLAGS  := -Os -Wall -Wextra -mwindows
-LDFLAGS := -s -mwindows
-LDLIBS  := -lcomdlg32 -lgdi32 -lcomctl32 -lshell32
-
-.PHONY: all run clean rebuild
-
-all: $(TARGET)
-
-$(TARGET): $(OBJ)
-	$(CC) $(LDFLAGS) $^ -o $@ $(LDLIBS)
-
-%.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
-
-run: $(TARGET)
-	./$(TARGET)
-
+CC:=gcc
+CFLAGS:=-Os -mwindows -fno-ident -ffunction-sections -fdata-sections
+LDFLAGS:=-s -Wl,--gc-sections
+LDLIBS:=-lcomdlg32 -lgdi32 -lcomctl32 -lshell32
+all:
+	$(CC) $(CFLAGS) notepad_2.c -o notepad.exe $(LDFLAGS) $(LDLIBS)
 clean:
-	rm -f $(OBJ) $(TARGET)
-
-rebuild: clean all
+	rm -f notepad.exe

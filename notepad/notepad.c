@@ -7,1128 +7,682 @@
 #include <shellapi.h>
 #include <wchar.h>
 
-#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
-#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
-#endif
+#define IDC_E 101
+#define IDC_S 102
+#define IDC_G 4001
+#define IDC_FR_FIND 4101
+#define IDC_FR_REP 4102
+#define IDC_FR_CASE 4103
+#define IDC_FR_WORD 4104
+#define IDC_FR_PREV 4105
+#define IDC_FR_NEXT 4106
+#define IDC_FR_REPL 4107
+#define IDC_FR_RALL 4108
+#define IDM_NEW 1001
+#define IDM_OPEN 1002
+#define IDM_SAVE 1003
+#define IDM_SAVEAS 1004
+#define IDM_EXIT 1005
+#define IDM_UNDO 2001
+#define IDM_REDO 2008
+#define IDM_CUT 2002
+#define IDM_COPY 2003
+#define IDM_PASTE 2004
+#define IDM_DEL 2005
+#define IDM_ALL 2006
+#define IDM_GOTO 2007
+#define IDM_FIND 2009
+#define IDM_FINDNEXT 2010
+#define IDM_REPLACE 2011
+#define IDM_FINDPREV 2012
+#define IDM_SB 3003
+#define IDM_WW 3004
+#define CAP 256
 
-typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
-typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
+typedef struct { WCHAR *t; DWORD a, b; } Snap;
+static HWND hE, hS, hFindDlg, hMain;
+static HFONT hF;
+static BOOL bS = 1, bW, bHist, bFrReplace, bOvr;
+static WCHAR path[MAX_PATH], dir[MAX_PATH];
+static WCHAR find_buf[256], rep_buf[256];
+static DWORD find_flags = FR_DOWN;
+static Snap uS[CAP], rS[CAP], cur;
+static int uC, rC;
+static WNDPROC origE;
 
-#define IDC_EDIT            101
-#define IDC_STATUS          102
+static void *alloc(size_t n) { return HeapAlloc(GetProcessHeap(), 0, n); }
+static void free_p(void *p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
+static void free_snap(Snap *s) { free_p(s->t); s->t = 0; s->a = s->b = 0; }
+static void clear_snaps(Snap *a, int *c) { for (int i = 0; i < *c; i++) free_snap(&a[i]); *c = 0; }
 
-#define IDM_FILE_NEW        1001
-#define IDM_FILE_OPEN       1002
-#define IDM_FILE_SAVE       1003
-#define IDM_FILE_SAVEAS     1004
-#define IDM_FILE_EXIT       1005
+static void push_snap(Snap *a, int *c, Snap s) {
+    if (*c >= CAP) { free_snap(&a[0]); memmove(a, a + 1, (CAP - 1) * sizeof(Snap)); *c = CAP - 1; }
+    a[(*c)++] = s;
+}
 
-#define IDM_EDIT_UNDO       2001
-#define IDM_EDIT_REDO       2008
-#define IDM_EDIT_CUT        2002
-#define IDM_EDIT_COPY       2003
-#define IDM_EDIT_PASTE      2004
-#define IDM_EDIT_DELETE     2005
-#define IDM_EDIT_SELECTALL  2006
-#define IDM_EDIT_GOTO       2007
+static WCHAR *get_edit_text(int *out_len) {
+    int n = GetWindowTextLengthW(hE); if (n < 0) n = 0;
+    WCHAR *b = alloc((n + 1) * 2);
+    if (!b) return 0;
+    if (n) GetWindowTextW(hE, b, n + 1); else *b = 0;
+    if (out_len) *out_len = n;
+    return b;
+}
 
-#define IDM_VIEW_STATUSBAR  3003
-#define IDM_VIEW_WORDWRAP   3004
+static void snap_now(Snap *o) {
+    free_snap(o);
+    o->t = get_edit_text(0);
+    SendMessageW(hE, EM_GETSEL, (WPARAM)&o->a, (LPARAM)&o->b);
+}
 
-#define IDC_GOTO_EDIT       4001
+static void upd_sb(void) {
+    if (!hS || !bS || !hE) return;
+    DWORD s = 0; SendMessageW(hE, EM_GETSEL, (WPARAM)&s, 0);
+    int ln = SendMessageW(hE, EM_LINEFROMCHAR, s, 0);
+    int ls = SendMessageW(hE, EM_LINEINDEX, ln, 0);
+    WCHAR b[64]; wsprintfW(b, L"  Ln %d, Col %d", ln + 1, (int)s - (ls < 0 ? 0 : ls) + 1);
+    SendMessageW(hS, SB_SETTEXTW, 0, (LPARAM)b);
+    SendMessageW(hS, SB_SETTEXTW, 1, (LPARAM)(bOvr ? L"OVR" : L"INS"));
+}
 
-#define UNDO_STACK_CAP      256
+static void upd_sb_parts(HWND w) {
+    if (!hS) return;
+    RECT r; GetClientRect(w, &r);
+    int parts[2] = { r.right - 72 > 120 ? r.right - 72 : -1, -1 };
+    if (parts[0] != -1) SendMessageW(hS, SB_SETPARTS, 2, (LPARAM)parts);
+    else SendMessageW(hS, SB_SETPARTS, 1, (LPARAM)parts);
+}
 
-typedef struct {
-    WCHAR *text;
-    DWORD  selStart;
-    DWORD  selEnd;
-} TextSnapshot;
+static void upd_title(HWND w) {
+    WCHAR t[MAX_PATH + 32];
+    wsprintfW(t, L"%s%s - Notepad", SendMessageW(hE, EM_GETMODIFY, 0, 0) ? L"*" : L"", *path ? path : L"Untitled");
+    SetWindowTextW(w, t);
+}
 
-static HWND         g_hEdit = NULL;
-static HWND         g_hStatus = NULL;
-static HFONT        g_hFont = NULL;
-static BOOL         g_bShowStatus = TRUE;
-static BOOL         g_bWordWrap = FALSE;
-static WCHAR        g_szFilePath[MAX_PATH] = L"";
-static WCHAR        g_szInitialDir[MAX_PATH] = L"";
+static void sync_menu(HWND w) {
+    HMENU m = GetMenu(w); if (!m) return;
+    CheckMenuItem(m, IDM_SB, bS ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(m, IDM_WW, bW ? MF_CHECKED : MF_UNCHECKED);
+    EnableMenuItem(m, IDM_UNDO, uC ? MF_ENABLED : MF_GRAYED);
+    EnableMenuItem(m, IDM_REDO, rC ? MF_ENABLED : MF_GRAYED);
+}
 
-static TextSnapshot g_undoStack[UNDO_STACK_CAP];
-static int          g_undoCount = 0;
-static TextSnapshot g_redoStack[UNDO_STACK_CAP];
-static int          g_redoCount = 0;
-static TextSnapshot g_currentSnap = {NULL, 0, 0};
-static BOOL         g_bApplyingHistory = FALSE;
-static WNDPROC      g_origEditProc = NULL;
+static void layout(HWND w, int cw, int ch) {
+    int sh = 0;
+    if (hS && bS) {
+        RECT r; ShowWindow(hS, SW_SHOW); SendMessageW(hS, WM_SIZE, 0, 0);
+        upd_sb_parts(w);
+        GetWindowRect(hS, &r); sh = r.bottom - r.top;
+    } else if (hS) ShowWindow(hS, SW_HIDE);
+    if (hE) MoveWindow(hE, 0, 0, cw, ch > sh ? ch - sh : 0, 1);
+}
 
-static void UpdateStatusBar(void);
-static BOOL LoadFileToEdit(HWND hwnd, LPCWSTR path);
-static void LayoutControls(HWND hwnd, int w, int h);
-static LRESULT CALLBACK EditSubclassProc(HWND hEdit, UINT msg, WPARAM wParam, LPARAM lParam);
-static void ApplyLightThemeRecursive(HWND hwnd);
-
-static void SetDwmLightMode(HWND hwnd) {
-    if (!hwnd) return;
-    HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
-    if (!hDwm) return;
-    PFN_DwmSetWindowAttribute pfnSetAttr =
-        (PFN_DwmSetWindowAttribute)GetProcAddress(hDwm, "DwmSetWindowAttribute");
-    if (pfnSetAttr) {
-        BOOL dark = FALSE;
-        pfnSetAttr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+static LRESULT CALLBACK edit_proc(HWND e, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_KEYDOWN && wp == VK_INSERT && !(GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+        bOvr = !bOvr;
+        upd_sb();
+        return 0;
     }
-    FreeLibrary(hDwm);
-}
-
-static void SetExplorerTheme(HWND hwnd) {
-    if (!hwnd) return;
-    HMODULE hTheme = LoadLibraryW(L"uxtheme.dll");
-    if (!hTheme) return;
-    PFN_SetWindowTheme pfnSetTheme =
-        (PFN_SetWindowTheme)GetProcAddress(hTheme, "SetWindowTheme");
-    if (pfnSetTheme) {
-        pfnSetTheme(hwnd, L"Explorer", NULL);
-    }
-    FreeLibrary(hTheme);
-}
-
-static void ApplyLightThemeToWindow(HWND hwnd) {
-    if (!hwnd) return;
-    SetDwmLightMode(hwnd);
-    SetExplorerTheme(hwnd);
-}
-
-static void ApplyLightThemeRecursive(HWND hwnd) {
-    if (!hwnd) return;
-    ApplyLightThemeToWindow(hwnd);
-    HWND child = GetWindow(hwnd, GW_CHILD);
-    while (child) {
-        ApplyLightThemeRecursive(child);
-        child = GetWindow(child, GW_HWNDNEXT);
-    }
-}
-
-static UINT_PTR CALLBACK LightFileDialogHook(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam) {
-    (void)wParam;
-    (void)lParam;
-    switch (msg) {
-        case WM_INITDIALOG: {
-            HWND parent = GetParent(hdlg);
-            ApplyLightThemeRecursive(parent ? parent : hdlg);
-            ApplyLightThemeRecursive(hdlg);
-            break;
+    if (m == WM_CHAR && bOvr && wp >= 32 && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+        DWORD a = 0, b = 0;
+        SendMessageW(e, EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
+        BOOL sel_next = 0;
+        if (a == b) {
+            int n = GetWindowTextLengthW(e);
+            if ((int)a < n) {
+                int ln = SendMessageW(e, EM_LINEFROMCHAR, a, 0);
+                int le = SendMessageW(e, EM_LINEINDEX, ln, 0) + SendMessageW(e, EM_LINELENGTH, a, 0);
+                if ((int)a < le) sel_next = 1;
+            }
         }
-        case WM_SHOWWINDOW:
-            ApplyLightThemeRecursive(hdlg);
+        SendMessageW(e, WM_SETREDRAW, 0, 0);
+        if (sel_next) SendMessageW(e, EM_SETSEL, a, a + 1);
+        LRESULT r = CallWindowProcW(origE, e, m, wp, lp);
+        SendMessageW(e, WM_SETREDRAW, 1, 0);
+        InvalidateRect(e, 0, 0);
+        upd_sb();
+        return r;
+    }
+    LRESULT r = CallWindowProcW(origE, e, m, wp, lp);
+    if (m == WM_LBUTTONUP || m == WM_LBUTTONDOWN || m == WM_KEYDOWN ||
+        m == WM_KEYUP || m == EM_SETSEL || m == EM_REPLACESEL ||
+        m == WM_PASTE || m == WM_CUT || m == WM_CLEAR || m == WM_SETTEXT) upd_sb();
+    return r;
+}
+
+static void apply_snap(HWND w, Snap *s, BOOL mod) {
+    bHist = 1;
+    SetWindowTextW(hE, s->t ? s->t : L"");
+    SendMessageW(hE, EM_SETSEL, s->a, s->b);
+    SendMessageW(hE, EM_SCROLLCARET, 0, 0);
+    SendMessageW(hE, EM_SETMODIFY, mod, 0);
+    bHist = 0;
+    upd_title(w); upd_sb(); sync_menu(w);
+}
+
+static void hist_step(HWND w, Snap *src, int *sc, Snap *dst, int *dc, BOOL mod) {
+    if (!*sc) return;
+    Snap x = src[--(*sc)];
+    if (cur.t) push_snap(dst, dc, cur);
+    cur = x;
+    apply_snap(w, &cur, mod);
+}
+
+static void rec_edit(HWND w) {
+    if (bHist) return;
+    Snap n = {0}; snap_now(&n);
+    if (!cur.t) { cur = n; sync_menu(w); return; }
+    if (!wcscmp(cur.t, n.t ? n.t : L"")) { free_snap(&n); return; }
+    push_snap(uS, &uC, cur); cur = n; clear_snaps(rS, &rC); sync_menu(w);
+}
+
+static void mk_edit(HWND w, BOOL wrap) {
+    int n = 0; WCHAR *t = hE ? get_edit_text(&n) : 0;
+    DWORD a = 0, b = 0; BOOL mod = 0;
+    if (hE) { SendMessageW(hE, EM_GETSEL, (WPARAM)&a, (LPARAM)&b); mod = SendMessageW(hE, EM_GETMODIFY, 0, 0); DestroyWindow(hE); }
+    DWORD st = WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL;
+    if (!wrap) st |= WS_HSCROLL | ES_AUTOHSCROLL;
+    hE = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", st, 0, 0, 0, 0, w, (HMENU)IDC_E, GetModuleHandleW(0), 0);
+    origE = (WNDPROC)SetWindowLongPtrW(hE, GWLP_WNDPROC, (LONG_PTR)edit_proc);
+    if (hF) SendMessageW(hE, WM_SETFONT, (WPARAM)hF, 0);
+    bHist = 1;
+    SetWindowTextW(hE, t ? t : L"");
+    int nn = GetWindowTextLengthW(hE);
+    if ((int)b > nn) b = nn; if ((int)a > nn) a = nn;
+    SendMessageW(hE, EM_SETSEL, a, b); SendMessageW(hE, EM_SCROLLCARET, 0, 0); SendMessageW(hE, EM_SETMODIFY, mod, 0);
+    bHist = 0;
+    free_p(t);
+    RECT r; GetClientRect(w, &r); layout(w, r.right, r.bottom);
+    if (GetFocus() == w || IsChild(w, GetFocus())) SetFocus(hE);
+    upd_sb();
+}
+
+static BOOL is_word_char(WCHAR c) {
+    return iswalnum(c) || c == L'_';
+}
+
+static BOOL match_at(const WCHAR *txt, int tlen, int pos, const WCHAR *pat, int plen, DWORD flags) {
+    if (pos < 0 || pos + plen > tlen) return 0;
+    if (flags & FR_MATCHCASE) {
+        if (wmemcmp(txt + pos, pat, plen) != 0) return 0;
+    } else {
+        if (_wcsnicmp(txt + pos, pat, plen) != 0) return 0;
+    }
+    if (flags & FR_WHOLEWORD) {
+        if (pos > 0 && is_word_char(txt[pos - 1])) return 0;
+        if (pos + plen < tlen && is_word_char(txt[pos + plen])) return 0;
+    }
+    return 1;
+}
+
+static BOOL do_find(HWND w, DWORD flags) {
+    if (!*find_buf) return 0;
+    int tlen = 0;
+    WCHAR *txt = get_edit_text(&tlen);
+    if (!txt) return 0;
+    int plen = lstrlenW(find_buf);
+    DWORD sel_a = 0, sel_b = 0;
+    SendMessageW(hE, EM_GETSEL, (WPARAM)&sel_a, (LPARAM)&sel_b);
+    int found = -1;
+    if (flags & FR_DOWN) {
+        int start = (int)sel_b;
+        for (int i = start; i <= tlen - plen; i++) {
+            if (match_at(txt, tlen, i, find_buf, plen, flags)) { found = i; break; }
+        }
+    } else {
+        int start = (int)sel_a - 1;
+        if (start > tlen - plen) start = tlen - plen;
+        for (int i = start; i >= 0; i--) {
+            if (match_at(txt, tlen, i, find_buf, plen, flags)) { found = i; break; }
+        }
+    }
+    free_p(txt);
+    if (found >= 0) {
+        SendMessageW(hE, EM_SETSEL, found, found + plen);
+        SendMessageW(hE, EM_SCROLLCARET, 0, 0);
+        upd_sb();
+        return 1;
+    }
+    WCHAR msg[320];
+    wsprintfW(msg, L"Cannot find \"%s\".", find_buf);
+    MessageBoxW(hFindDlg ? hFindDlg : w, msg, L"Notepad", MB_ICONINFORMATION);
+    return 0;
+}
+
+static BOOL sel_matches_find(DWORD flags) {
+    if (!*find_buf) return 0;
+    DWORD a = 0, b = 0;
+    SendMessageW(hE, EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
+    int plen = lstrlenW(find_buf);
+    if ((int)(b - a) != plen) return 0;
+    int tlen = 0;
+    WCHAR *txt = get_edit_text(&tlen);
+    if (!txt) return 0;
+    BOOL ok = match_at(txt, tlen, (int)a, find_buf, plen, flags);
+    free_p(txt);
+    return ok;
+}
+
+static void do_replace_all(HWND w, DWORD flags) {
+    if (!*find_buf) return;
+    int tlen = 0;
+    WCHAR *txt = get_edit_text(&tlen);
+    if (!txt) return;
+    int plen = lstrlenW(find_buf);
+    int rlen = lstrlenW(rep_buf);
+    int count = 0;
+    size_t cap = (size_t)tlen + 256;
+    WCHAR *out = alloc(cap * sizeof(WCHAR));
+    if (!out) { free_p(txt); return; }
+    size_t oi = 0;
+    int i = 0;
+    while (i <= tlen - plen) {
+        if (match_at(txt, tlen, i, find_buf, plen, flags)) {
+            if (oi + (size_t)rlen + 1 >= cap) {
+                cap = cap * 2 + (size_t)rlen + 64;
+                WCHAR *nb = HeapReAlloc(GetProcessHeap(), 0, out, cap * sizeof(WCHAR));
+                if (!nb) { free_p(out); free_p(txt); return; }
+                out = nb;
+            }
+            wmemcpy(out + oi, rep_buf, rlen);
+            oi += (size_t)rlen;
+            i += plen;
+            count++;
+        } else {
+            if (oi + 2 >= cap) {
+                cap = cap * 2 + 64;
+                WCHAR *nb = HeapReAlloc(GetProcessHeap(), 0, out, cap * sizeof(WCHAR));
+                if (!nb) { free_p(out); free_p(txt); return; }
+                out = nb;
+            }
+            out[oi++] = txt[i++];
+        }
+    }
+    while (i < tlen) {
+        if (oi + 2 >= cap) {
+            cap = cap * 2 + 64;
+            WCHAR *nb = HeapReAlloc(GetProcessHeap(), 0, out, cap * sizeof(WCHAR));
+            if (!nb) { free_p(out); free_p(txt); return; }
+            out = nb;
+        }
+        out[oi++] = txt[i++];
+    }
+    out[oi] = 0;
+    free_p(txt);
+    if (count > 0) {
+        SendMessageW(hE, WM_SETREDRAW, 0, 0);
+        SetWindowTextW(hE, out);
+        SendMessageW(hE, EM_SETMODIFY, 1, 0);
+        SendMessageW(hE, WM_SETREDRAW, 1, 0);
+        InvalidateRect(hE, 0, 1);
+        rec_edit(w);
+        upd_title(w);
+        upd_sb();
+    }
+    free_p(out);
+    WCHAR msg[128];
+    wsprintfW(msg, L"Replaced %d occurrence%s.", count, count == 1 ? L"" : L"s");
+    MessageBoxW(hFindDlg ? hFindDlg : w, msg, L"Replace All", MB_ICONINFORMATION);
+}
+
+static void add_w(BYTE **p, WORD v) { *(WORD *)*p = v; *p += 2; }
+static void add_s(BYTE **p, LPCWSTR s) { int l = (lstrlenW(s) + 1) * 2; memcpy(*p, s, l); *p += l; }
+
+static void sync_fr_from_dlg(HWND d) {
+    GetDlgItemTextW(d, IDC_FR_FIND, find_buf, 256);
+    if (bFrReplace) GetDlgItemTextW(d, IDC_FR_REP, rep_buf, 256);
+    find_flags &= ~(FR_MATCHCASE | FR_WHOLEWORD);
+    if (IsDlgButtonChecked(d, IDC_FR_CASE) == BST_CHECKED) find_flags |= FR_MATCHCASE;
+    if (IsDlgButtonChecked(d, IDC_FR_WORD) == BST_CHECKED) find_flags |= FR_WHOLEWORD;
+}
+
+static INT_PTR CALLBACK fr_dlg_proc(HWND d, UINT m, WPARAM wp, LPARAM lp) {
+    (void)lp;
+    switch (m) {
+        case WM_INITDIALOG:
+            SetDlgItemTextW(d, IDC_FR_FIND, find_buf);
+            if (bFrReplace) SetDlgItemTextW(d, IDC_FR_REP, rep_buf);
+            CheckDlgButton(d, IDC_FR_CASE, (find_flags & FR_MATCHCASE) ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(d, IDC_FR_WORD, (find_flags & FR_WHOLEWORD) ? BST_CHECKED : BST_UNCHECKED);
+            SendDlgItemMessageW(d, IDC_FR_FIND, EM_SETSEL, 0, -1);
+            SetFocus(GetDlgItem(d, IDC_FR_FIND));
+            return 0;
+        case WM_COMMAND:
+            switch (LOWORD(wp)) {
+                case IDC_FR_PREV:
+                    sync_fr_from_dlg(d);
+                    find_flags &= ~FR_DOWN;
+                    do_find(hMain, find_flags);
+                    return 1;
+                case IDC_FR_NEXT:
+                case IDOK:
+                    sync_fr_from_dlg(d);
+                    find_flags |= FR_DOWN;
+                    do_find(hMain, find_flags);
+                    return 1;
+                case IDC_FR_REPL:
+                    sync_fr_from_dlg(d);
+                    if (sel_matches_find(find_flags)) {
+                        SendMessageW(hE, EM_REPLACESEL, 1, (LPARAM)rep_buf);
+                        upd_title(hMain);
+                        upd_sb();
+                    }
+                    do_find(hMain, find_flags);
+                    return 1;
+                case IDC_FR_RALL:
+                    sync_fr_from_dlg(d);
+                    do_replace_all(hMain, find_flags);
+                    return 1;
+                case IDCANCEL:
+                    DestroyWindow(d);
+                    return 1;
+            }
             break;
+        case WM_CLOSE:
+            DestroyWindow(d);
+            return 1;
+        case WM_DESTROY:
+            hFindDlg = 0;
+            SetFocus(hE);
+            return 1;
     }
     return 0;
 }
 
-static void EnsureInitialDir(void) {
-    if (g_szInitialDir[0] == L'\0') {
-        DWORD len = GetCurrentDirectoryW(MAX_PATH, g_szInitialDir);
-        if (len == 0 || len >= MAX_PATH) {
-            lstrcpynW(g_szInitialDir, L".", MAX_PATH);
+static void open_find_replace(HWND w, BOOL replace) {
+    if (hFindDlg) { DestroyWindow(hFindDlg); hFindDlg = 0; }
+    bFrReplace = replace;
+    DWORD sel_a = 0, sel_b = 0;
+    SendMessageW(hE, EM_GETSEL, (WPARAM)&sel_a, (LPARAM)&sel_b);
+    if (sel_b > sel_a && sel_b - sel_a < 256) {
+        int tlen = 0; WCHAR *txt = get_edit_text(&tlen);
+        if (txt) {
+            int n = (int)(sel_b - sel_a);
+            wmemcpy(find_buf, txt + sel_a, n);
+            find_buf[n] = 0;
+            free_p(txt);
         }
     }
-}
+    BYTE buf[2048] = {0}, *p = buf;
+    DLGTEMPLATE *dt = (DLGTEMPLATE *)p;
+    dt->style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_SETFONT;
+    dt->cdit = replace ? 10 : 7;
+    dt->cx = 248;
+    dt->cy = replace ? 100 : 78;
+    p += sizeof(*dt);
+    add_w(&p, 0); add_w(&p, 0);
+    add_s(&p, replace ? L"Replace" : L"Find");
+    add_w(&p, 9); add_s(&p, L"Segoe UI");
 
-static void FreeSnapshot(TextSnapshot *snap) {
-    if (!snap) return;
-    if (snap->text) {
-        HeapFree(GetProcessHeap(), 0, snap->text);
-        snap->text = NULL;
-    }
-    snap->selStart = 0;
-    snap->selEnd = 0;
-}
-
-static void ClearSnapshotArray(TextSnapshot *arr, int *count) {
-    for (int i = 0; i < *count; i++) {
-        FreeSnapshot(&arr[i]);
-    }
-    *count = 0;
-}
-
-static BOOL CaptureEditSnapshot(TextSnapshot *out) {
-    if (!g_hEdit || !out) return FALSE;
-    int len = GetWindowTextLengthW(g_hEdit);
-    if (len < 0) len = 0;
-
-    WCHAR *buf = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)(len + 1) * sizeof(WCHAR));
-    if (!buf) return FALSE;
-
-    if (len > 0) {
-        GetWindowTextW(g_hEdit, buf, len + 1);
+    struct { short x, y, cx, cy; WORD id, cls; DWORD style; LPCWSTR txt; } items[10];
+    int n = 0;
+    items[n++] = (typeof(items[0])){8, 10, 48, 10, (WORD)-1, 0x0082, WS_CHILD | WS_VISIBLE, L"Find what:"};
+    items[n++] = (typeof(items[0])){58, 8, 128, 14, IDC_FR_FIND, 0x0081, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, L""};
+    if (replace) {
+        items[n++] = (typeof(items[0])){8, 28, 48, 10, (WORD)-1, 0x0082, WS_CHILD | WS_VISIBLE, L"Replace with:"};
+        items[n++] = (typeof(items[0])){58, 26, 128, 14, IDC_FR_REP, 0x0081, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, L""};
+        items[n++] = (typeof(items[0])){8, 52, 80, 12, IDC_FR_CASE, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, L"Match &case"};
+        items[n++] = (typeof(items[0])){8, 66, 95, 12, IDC_FR_WORD, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, L"Match &whole word"};
+        items[n++] = (typeof(items[0])){192, 8, 48, 14, IDC_FR_NEXT, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, L"Find &Next"};
+        items[n++] = (typeof(items[0])){192, 26, 48, 14, IDC_FR_PREV, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP, L"Find &Prev"};
+        items[n++] = (typeof(items[0])){192, 44, 48, 14, IDC_FR_REPL, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP, L"&Replace"};
+        items[n++] = (typeof(items[0])){192, 62, 48, 14, IDC_FR_RALL, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP, L"Replace &All"};
     } else {
-        buf[0] = L'\0';
+        items[n++] = (typeof(items[0])){8, 34, 80, 12, IDC_FR_CASE, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, L"Match &case"};
+        items[n++] = (typeof(items[0])){8, 48, 95, 12, IDC_FR_WORD, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, L"Match &whole word"};
+        items[n++] = (typeof(items[0])){192, 8, 48, 14, IDC_FR_NEXT, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, L"Find &Next"};
+        items[n++] = (typeof(items[0])){192, 26, 48, 14, IDC_FR_PREV, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP, L"Find &Prev"};
+        items[n++] = (typeof(items[0])){192, 44, 48, 14, IDCANCEL, 0x0080, WS_CHILD | WS_VISIBLE | WS_TABSTOP, L"Cancel"};
     }
 
-    DWORD selStart = 0, selEnd = 0;
-    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
-
-    FreeSnapshot(out);
-    out->text = buf;
-    out->selStart = selStart;
-    out->selEnd = selEnd;
-    return TRUE;
+    for (int i = 0; i < n; i++) {
+        p = (BYTE *)(((ULONG_PTR)p + 3) & ~3u);
+        DLGITEMTEMPLATE *it = (DLGITEMTEMPLATE *)p;
+        it->style = items[i].style;
+        it->x = items[i].x; it->y = items[i].y; it->cx = items[i].cx; it->cy = items[i].cy; it->id = items[i].id;
+        p += sizeof(*it);
+        add_w(&p, 0xFFFF); add_w(&p, items[i].cls); add_s(&p, items[i].txt); add_w(&p, 0);
+    }
+    hFindDlg = CreateDialogIndirectParamW(GetModuleHandleW(0), (LPCDLGTEMPLATE)buf, w, fr_dlg_proc, 0);
+    if (hFindDlg) ShowWindow(hFindDlg, SW_SHOW);
 }
 
-static void PushSnapshot(TextSnapshot *arr, int *count, TextSnapshot snap) {
-    if (*count >= UNDO_STACK_CAP) {
-        FreeSnapshot(&arr[0]);
-        memmove(&arr[0], &arr[1], (size_t)(UNDO_STACK_CAP - 1) * sizeof(TextSnapshot));
-        *count = UNDO_STACK_CAP - 1;
-    }
-    arr[(*count)++] = snap;
-}
-
-static BOOL SnapshotsEqualText(const TextSnapshot *a, const TextSnapshot *b) {
-    const WCHAR *sa = (a && a->text) ? a->text : L"";
-    const WCHAR *sb = (b && b->text) ? b->text : L"";
-    return wcscmp(sa, sb) == 0;
-}
-
-static void ResetHistoryToCurrentEdit(void) {
-    ClearSnapshotArray(g_undoStack, &g_undoCount);
-    ClearSnapshotArray(g_redoStack, &g_redoCount);
-    FreeSnapshot(&g_currentSnap);
-    CaptureEditSnapshot(&g_currentSnap);
-}
-
-static void SyncMenuState(HWND hwnd) {
-    HMENU hMenu = GetMenu(hwnd);
-    if (!hMenu) return;
-
-    CheckMenuItem(hMenu, IDM_VIEW_STATUSBAR,
-                  MF_BYCOMMAND | (g_bShowStatus ? MF_CHECKED : MF_UNCHECKED));
-    CheckMenuItem(hMenu, IDM_VIEW_WORDWRAP,
-                  MF_BYCOMMAND | (g_bWordWrap ? MF_CHECKED : MF_UNCHECKED));
-
-    EnableMenuItem(hMenu, IDM_EDIT_UNDO,
-                   MF_BYCOMMAND | (g_undoCount > 0 ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(hMenu, IDM_EDIT_REDO,
-                   MF_BYCOMMAND | (g_redoCount > 0 ? MF_ENABLED : MF_GRAYED));
-}
-
-static void RecreateEditControl(HWND hwnd, BOOL wrap) {
-    if (!hwnd) return;
-
-    int len = g_hEdit ? GetWindowTextLengthW(g_hEdit) : 0;
-    if (len < 0) len = 0;
-
-    WCHAR *text = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)(len + 1) * sizeof(WCHAR));
-    if (!text) return;
-    if (len > 0 && g_hEdit) {
-        GetWindowTextW(g_hEdit, text, len + 1);
-    } else {
-        text[0] = L'\0';
-    }
-
-    DWORD selStart = 0, selEnd = 0;
-    BOOL modified = FALSE;
-    if (g_hEdit) {
-        SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
-        modified = (BOOL)SendMessageW(g_hEdit, EM_GETMODIFY, 0, 0);
-        DestroyWindow(g_hEdit);
-        g_hEdit = NULL;
-    }
-
-    DWORD style = WS_CHILD | WS_VISIBLE | WS_VSCROLL |
-                  ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL;
-    if (!wrap) {
-        style |= WS_HSCROLL | ES_AUTOHSCROLL;
-    }
-
-    g_hEdit = CreateWindowExW(
-        WS_EX_CLIENTEDGE, L"EDIT", L"",
-        style,
-        0, 0, 0, 0,
-        hwnd, (HMENU)IDC_EDIT, GetModuleHandleW(NULL), NULL
-    );
-
-    if (g_hEdit) {
-        g_origEditProc = (WNDPROC)SetWindowLongPtrW(g_hEdit, GWLP_WNDPROC, (LONG_PTR)EditSubclassProc);
-        if (g_hFont) {
-            SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_hFont, FALSE);
-        }
-
-        g_bApplyingHistory = TRUE;
-        SetWindowTextW(g_hEdit, text);
-        int newLen = GetWindowTextLengthW(g_hEdit);
-        if ((int)selEnd > newLen) selEnd = (DWORD)newLen;
-        if ((int)selStart > newLen) selStart = (DWORD)newLen;
-        SendMessageW(g_hEdit, EM_SETSEL, (WPARAM)selStart, (LPARAM)selEnd);
-        SendMessageW(g_hEdit, EM_SCROLLCARET, 0, 0);
-        SendMessageW(g_hEdit, EM_SETMODIFY, (WPARAM)(modified ? TRUE : FALSE), 0);
-        g_bApplyingHistory = FALSE;
-
-        ApplyLightThemeRecursive(g_hEdit);
-    }
-
-    HeapFree(GetProcessHeap(), 0, text);
-
-    RECT rc = {0};
-    GetClientRect(hwnd, &rc);
-    LayoutControls(hwnd, rc.right - rc.left, rc.bottom - rc.top);
-    if (GetFocus() == hwnd || IsChild(hwnd, GetFocus())) {
-        SetFocus(g_hEdit);
-    }
-    UpdateStatusBar();
-}
-
-static void SetAppTitle(HWND hwnd) {
-    WCHAR title[MAX_PATH + 48];
-    const WCHAR *name = g_szFilePath[0] ? g_szFilePath : L"Untitled";
-    BOOL dirty = (BOOL)SendMessageW(g_hEdit, EM_GETMODIFY, 0, 0);
-    wsprintfW(title, L"%s%s - Notepad", dirty ? L"*" : L"", name);
-    SetWindowTextW(hwnd, title);
-}
-
-static void UpdateStatusBar(void) {
-    if (!g_hStatus || !g_bShowStatus || !g_hEdit) return;
-
-    DWORD selStart = 0;
-    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&selStart, 0);
-
-    int line = (int)SendMessageW(g_hEdit, EM_LINEFROMCHAR, (WPARAM)selStart, 0);
-    int lineStart = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)line, 0);
-    if (lineStart < 0) lineStart = 0;
-    int col = (int)selStart - lineStart;
-    if (col < 0) col = 0;
-
-    WCHAR buf[64];
-    wsprintfW(buf, L"  Ln %d, Col %d", line + 1, col + 1);
-    SendMessageW(g_hStatus, SB_SETTEXTW, 0, (LPARAM)buf);
-}
-
-static LRESULT CALLBACK EditSubclassProc(HWND hEdit, UINT msg, WPARAM wParam, LPARAM lParam) {
-    LRESULT res = CallWindowProcW(g_origEditProc, hEdit, msg, wParam, lParam);
-    switch (msg) {
-        case WM_LBUTTONUP:
-        case WM_LBUTTONDOWN:
-        case WM_MOUSEMOVE:
-        case WM_KEYDOWN:
-        case WM_KEYUP:
-        case WM_CHAR:
-        case EM_SETSEL:
-        case EM_REPLACESEL:
-        case WM_PASTE:
-        case WM_CUT:
-        case WM_CLEAR:
-        case WM_SETTEXT:
-            UpdateStatusBar();
-            break;
-    }
-    return res;
-}
-
-static void RecordEditChange(HWND hwnd) {
-    if (g_bApplyingHistory) return;
-
-    TextSnapshot next = {NULL, 0, 0};
-    if (!CaptureEditSnapshot(&next)) return;
-
-    if (!g_currentSnap.text) {
-        g_currentSnap = next;
-        SyncMenuState(hwnd);
-        return;
-    }
-
-    if (SnapshotsEqualText(&g_currentSnap, &next)) {
-        FreeSnapshot(&next);
-        return;
-    }
-
-    PushSnapshot(g_undoStack, &g_undoCount, g_currentSnap);
-    g_currentSnap = next;
-    ClearSnapshotArray(g_redoStack, &g_redoCount);
-    SyncMenuState(hwnd);
-}
-
-static void ApplySnapshotToEdit(HWND hwnd, const TextSnapshot *snap, BOOL modified) {
-    if (!g_hEdit || !snap) return;
-
-    g_bApplyingHistory = TRUE;
-    SetWindowTextW(g_hEdit, snap->text ? snap->text : L"");
-    SendMessageW(g_hEdit, EM_SETSEL, (WPARAM)snap->selStart, (LPARAM)snap->selEnd);
-    SendMessageW(g_hEdit, EM_SCROLLCARET, 0, 0);
-    SendMessageW(g_hEdit, EM_SETMODIFY, (WPARAM)(modified ? TRUE : FALSE), 0);
-    g_bApplyingHistory = FALSE;
-
-    SetAppTitle(hwnd);
-    UpdateStatusBar();
-    SyncMenuState(hwnd);
-}
-
-static void PerformUndo(HWND hwnd) {
-    if (g_undoCount <= 0) return;
-
-    TextSnapshot prev = g_undoStack[--g_undoCount];
-    if (g_currentSnap.text) {
-        PushSnapshot(g_redoStack, &g_redoCount, g_currentSnap);
-    }
-    g_currentSnap = prev;
-
-    ApplySnapshotToEdit(hwnd, &g_currentSnap, g_undoCount > 0 || g_szFilePath[0] != L'\0');
-}
-
-static void PerformRedo(HWND hwnd) {
-    if (g_redoCount <= 0) return;
-
-    TextSnapshot next = g_redoStack[--g_redoCount];
-    if (g_currentSnap.text) {
-        PushSnapshot(g_undoStack, &g_undoCount, g_currentSnap);
-    }
-    g_currentSnap = next;
-
-    ApplySnapshotToEdit(hwnd, &g_currentSnap, TRUE);
-}
-
-static void LayoutControls(HWND hwnd, int w, int h) {
-    (void)hwnd;
-    int statusH = 0;
-    if (g_hStatus && g_bShowStatus) {
-        ShowWindow(g_hStatus, SW_SHOW);
-        SendMessageW(g_hStatus, WM_SIZE, 0, 0);
-        RECT rcStatus = {0};
-        GetWindowRect(g_hStatus, &rcStatus);
-        statusH = rcStatus.bottom - rcStatus.top;
-    } else if (g_hStatus) {
-        ShowWindow(g_hStatus, SW_HIDE);
-    }
-
-    if (g_hEdit) {
-        int editH = (h - statusH > 0) ? (h - statusH) : 0;
-        MoveWindow(g_hEdit, 0, 0, w, editH, TRUE);
-    }
-}
-
-static WCHAR *NormalizeNewlinesToCRLF(const WCHAR *src, int len, int *outLen) {
-    int extra = 0;
-    for (int i = 0; i < len; i++) {
-        if (src[i] == L'\n' && (i == 0 || src[i - 1] != L'\r')) {
-            extra++;
-        } else if (src[i] == L'\r' && (i + 1 >= len || src[i + 1] != L'\n')) {
-            extra++;
-        }
-    }
-
-    int dstLen = len + extra;
-    WCHAR *dst = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)(dstLen + 1) * sizeof(WCHAR));
-    if (!dst) return NULL;
-
+static WCHAR *to_crlf(const WCHAR *s, int len) {
+    WCHAR *d = alloc((size_t)len * 2 * 2 + 4);
+    if (!d) return 0;
     int j = 0;
     for (int i = 0; i < len; i++) {
-        if (src[i] == L'\r') {
-            dst[j++] = L'\r';
-            dst[j++] = L'\n';
-            if (i + 1 < len && src[i + 1] == L'\n') {
-                i++;
-            }
-        } else if (src[i] == L'\n') {
-            dst[j++] = L'\r';
-            dst[j++] = L'\n';
-        } else {
-            dst[j++] = src[i];
-        }
+        if (s[i] == '\r' || s[i] == '\n') {
+            d[j++] = '\r'; d[j++] = '\n';
+            if (s[i] == '\r' && i + 1 < len && s[i + 1] == '\n') i++;
+        } else d[j++] = s[i];
     }
-    dst[j] = L'\0';
-    if (outLen) *outLen = j;
-    return dst;
+    d[j] = 0; return d;
 }
 
-static BOOL LoadFileToEdit(HWND hwnd, LPCWSTR path) {
-    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return FALSE;
+static BOOL load_file(HWND w, LPCWSTR p) {
+    HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD sz = GetFileSize(f, 0), rd = 0;
+    char *raw = alloc(sz + 3);
+    if (!raw || !ReadFile(f, raw, sz, &rd, 0)) { free_p(raw); CloseHandle(f); return 0; }
+    raw[rd] = raw[rd + 1] = 0; CloseHandle(f);
 
-    DWORD size = GetFileSize(hFile, NULL);
-    if (size == INVALID_FILE_SIZE) {
-        CloseHandle(hFile);
-        return FALSE;
-    }
-
-    char *raw = (char *)HeapAlloc(GetProcessHeap(), 0, (size_t)size + 3);
-    if (!raw) {
-        CloseHandle(hFile);
-        return FALSE;
-    }
-
-    DWORD read = 0;
-    if (!ReadFile(hFile, raw, size, &read, NULL)) {
-        HeapFree(GetProcessHeap(), 0, raw);
-        CloseHandle(hFile);
-        return FALSE;
-    }
-    raw[read] = '\0';
-    raw[read + 1] = '\0';
-    CloseHandle(hFile);
-
-    WCHAR *wbuf = NULL;
-    int wlen = 0;
-
-    if (read >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
-        int charCount = (int)((read - 2) / 2);
-        wbuf = NormalizeNewlinesToCRLF((const WCHAR *)(raw + 2), charCount, &wlen);
-    } else if (read >= 3 && (unsigned char)raw[0] == 0xEF &&
-               (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
-        const char *body = raw + 3;
-        DWORD bodyLen = read - 3;
-        int rawWLen = MultiByteToWideChar(CP_UTF8, 0, body, (int)bodyLen, NULL, 0);
-        WCHAR *tmp = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)(rawWLen + 1) * sizeof(WCHAR));
-        if (tmp) {
-            MultiByteToWideChar(CP_UTF8, 0, body, (int)bodyLen, tmp, rawWLen);
-            tmp[rawWLen] = L'\0';
-            wbuf = NormalizeNewlinesToCRLF(tmp, rawWLen, &wlen);
-            HeapFree(GetProcessHeap(), 0, tmp);
-        }
+    WCHAR *tmp = 0; int wlen = 0;
+    if (rd >= 2 && (BYTE)raw[0] == 0xFF && (BYTE)raw[1] == 0xFE) {
+        wlen = (rd - 2) / 2; tmp = alloc((wlen + 1) * 2); memcpy(tmp, raw + 2, wlen * 2); tmp[wlen] = 0;
     } else {
-        int rawWLen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw, (int)read, NULL, 0);
-        UINT codePage = (rawWLen > 0 || read == 0) ? CP_UTF8 : CP_ACP;
-        DWORD flags = (codePage == CP_UTF8) ? MB_ERR_INVALID_CHARS : 0;
-        rawWLen = MultiByteToWideChar(codePage, flags, raw, (int)read, NULL, 0);
-        WCHAR *tmp = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)(rawWLen + 1) * sizeof(WCHAR));
-        if (tmp) {
-            MultiByteToWideChar(codePage, flags, raw, (int)read, tmp, rawWLen);
-            tmp[rawWLen] = L'\0';
-            wbuf = NormalizeNewlinesToCRLF(tmp, rawWLen, &wlen);
-            HeapFree(GetProcessHeap(), 0, tmp);
-        }
+        const char *b = raw; DWORD bl = rd;
+        if (rd >= 3 && (BYTE)raw[0] == 0xEF && (BYTE)raw[1] == 0xBB && (BYTE)raw[2] == 0xBF) { b += 3; bl -= 3; }
+        UINT cp = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, b, bl, 0, 0) || !bl ? CP_UTF8 : CP_ACP;
+        DWORD fl = cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+        wlen = MultiByteToWideChar(cp, fl, b, bl, 0, 0);
+        tmp = alloc((wlen + 1) * 2);
+        MultiByteToWideChar(cp, fl, b, bl, tmp, wlen); tmp[wlen] = 0;
     }
+    free_p(raw);
+    WCHAR *wb = to_crlf(tmp, wlen); free_p(tmp);
+    if (!wb) return 0;
 
-    HeapFree(GetProcessHeap(), 0, raw);
-    if (!wbuf) return FALSE;
-
-    g_bApplyingHistory = TRUE;
-    SetWindowTextW(g_hEdit, wbuf);
-    SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
-    g_bApplyingHistory = FALSE;
-
-    HeapFree(GetProcessHeap(), 0, wbuf);
-
-    lstrcpynW(g_szFilePath, path, MAX_PATH);
-    ResetHistoryToCurrentEdit();
-    SetAppTitle(hwnd);
-    UpdateStatusBar();
-    SyncMenuState(hwnd);
-    return TRUE;
+    bHist = 1; SetWindowTextW(hE, wb); SendMessageW(hE, EM_SETMODIFY, 0, 0); bHist = 0;
+    free_p(wb);
+    lstrcpynW(path, p, MAX_PATH);
+    clear_snaps(uS, &uC); clear_snaps(rS, &rC); snap_now(&cur);
+    upd_title(w); upd_sb(); sync_menu(w);
+    return 1;
 }
 
-static BOOL SaveEditToFile(HWND hwnd, LPCWSTR path) {
-    int wlen = GetWindowTextLengthW(g_hEdit);
-    WCHAR *wbuf = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)(wlen + 1) * sizeof(WCHAR));
-    if (!wbuf) return FALSE;
-
-    GetWindowTextW(g_hEdit, wbuf, wlen + 1);
-
-    int u8len = WideCharToMultiByte(CP_UTF8, 0, wbuf, wlen, NULL, 0, NULL, NULL);
-    char *u8buf = (char *)HeapAlloc(GetProcessHeap(), 0, (size_t)u8len + 1);
-    if (!u8buf) {
-        HeapFree(GetProcessHeap(), 0, wbuf);
-        return FALSE;
-    }
-
-    WideCharToMultiByte(CP_UTF8, 0, wbuf, wlen, u8buf, u8len, NULL, NULL);
-    u8buf[u8len] = '\0';
-
-    HANDLE hFile = CreateFileW(path, GENERIC_WRITE, 0, NULL,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        HeapFree(GetProcessHeap(), 0, u8buf);
-        HeapFree(GetProcessHeap(), 0, wbuf);
-        return FALSE;
-    }
-
-    DWORD written = 0;
-    BOOL ok = WriteFile(hFile, u8buf, (DWORD)u8len, &written, NULL);
-    CloseHandle(hFile);
-
-    HeapFree(GetProcessHeap(), 0, u8buf);
-    HeapFree(GetProcessHeap(), 0, wbuf);
-
-    if (ok) {
-        SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
-        lstrcpynW(g_szFilePath, path, MAX_PATH);
-        SetAppTitle(hwnd);
-    }
+static BOOL save_file(HWND w, LPCWSTR p) {
+    int wl = 0; WCHAR *wb = get_edit_text(&wl);
+    int ul = WideCharToMultiByte(CP_UTF8, 0, wb, wl, 0, 0, 0, 0);
+    char *ub = alloc(ul + 1);
+    WideCharToMultiByte(CP_UTF8, 0, wb, wl, ub, ul, 0, 0); ub[ul] = 0;
+    HANDLE f = CreateFileW(p, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    DWORD wr = 0; BOOL ok = 0;
+    if (f != INVALID_HANDLE_VALUE) { ok = WriteFile(f, ub, ul, &wr, 0); CloseHandle(f); }
+    free_p(ub); free_p(wb);
+    if (ok) { SendMessageW(hE, EM_SETMODIFY, 0, 0); lstrcpynW(path, p, MAX_PATH); upd_title(w); }
     return ok;
 }
 
-static void ExtractDirFromPath(LPCWSTR path, WCHAR *outDir, size_t outCap) {
-    if (!path || !path[0] || !outDir || outCap == 0) return;
-    lstrcpynW(outDir, path, (int)outCap);
-    WCHAR *lastSep = NULL;
-    for (WCHAR *p = outDir; *p; p++) {
-        if (*p == L'\\' || *p == L'/') {
-            lastSep = p;
+static BOOL dlg_file(HWND w, BOOL save) {
+    if (!*dir) GetCurrentDirectoryW(MAX_PATH, dir);
+    WCHAR p[MAX_PATH] = L"";
+    if (save && *path) {
+        WCHAR fp[MAX_PATH]; GetFullPathNameW(path, MAX_PATH, fp, 0);
+        WCHAR *bs = wcsrchr(fp, '\\'); if (bs) lstrcpynW(p, bs + 1, MAX_PATH);
+    }
+    OPENFILENAMEW o = {sizeof(o), w, 0, save ? L"Text (*.txt)\0*.txt\0All\0*.*\0" : L"All\0*.*\0Text (*.txt)\0*.txt\0",
+                     0, 0, 1, p, MAX_PATH, 0, 0, save ? dir : dir, 0,
+                     (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST) | OFN_EXPLORER | OFN_NOCHANGEDIR,
+                     0, 0, save ? L"txt" : 0, 0, 0, 0};
+    if (!(save ? GetSaveFileNameW(&o) : GetOpenFileNameW(&o))) return 0;
+    if (save ? !save_file(w, p) : !load_file(w, p)) {
+        MessageBoxW(w, save ? L"Save failed" : L"Open failed", L"Error", MB_ICONERROR); return 0;
+    }
+    return 1;
+}
+
+static BOOL confirm_save(HWND w) {
+    if (!SendMessageW(hE, EM_GETMODIFY, 0, 0)) return 1;
+    int r = MessageBoxW(w, L"Save changes?", L"Notepad", MB_YESNOCANCEL | MB_ICONQUESTION);
+    return r == IDYES ? (*path ? save_file(w, path) : dlg_file(w, 1)) : r == IDNO;
+}
+
+static INT_PTR CALLBACK goto_proc(HWND d, UINT m, WPARAM wp, LPARAM lp) {
+    (void)lp;
+    if (m == WM_INITDIALOG) {
+        DWORD s = 0; SendMessageW(hE, EM_GETSEL, (WPARAM)&s, 0);
+        int ln = SendMessageW(hE, EM_LINEFROMCHAR, s, 0), ls = SendMessageW(hE, EM_LINEINDEX, ln, 0);
+        WCHAR b[32]; wsprintfW(b, L"%d:%d", ln + 1, (int)s - (ls < 0 ? 0 : ls) + 1);
+        SetDlgItemTextW(d, IDC_G, b); SendDlgItemMessageW(d, IDC_G, EM_SETSEL, 0, -1); return 0;
+    }
+    if (m == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+        if (LOWORD(wp) == IDOK) {
+            WCHAR b[64]; GetDlgItemTextW(d, IDC_G, b, 64);
+            int ln = 1, co = 1; swscanf(b, L"%d%*[,:]%d", &ln, &co);
+            int lc = SendMessageW(hE, EM_GETLINECOUNT, 0, 0);
+            ln = ln < 1 ? 1 : (ln > lc ? lc : ln);
+            int ls = SendMessageW(hE, EM_LINEINDEX, ln - 1, 0); if (ls < 0) ls = 0;
+            int ll = SendMessageW(hE, EM_LINELENGTH, ls, 0);
+            int pos = ls + (co > 1 ? (co - 1 > ll ? ll : co - 1) : 0);
+            SendMessageW(hE, EM_SETSEL, pos, pos); SendMessageW(hE, EM_SCROLLCARET, 0, 0); SetFocus(hE); upd_sb();
         }
+        EndDialog(d, LOWORD(wp)); return 1;
     }
-    if (lastSep) {
-        if (lastSep == outDir || (lastSep == outDir + 2 && outDir[1] == L':')) {
-            lastSep[1] = L'\0';
-        } else {
-            *lastSep = L'\0';
-        }
-    }
+    return 0;
 }
 
-static BOOL PromptOpen(HWND hwnd) {
-    EnsureInitialDir();
-    ApplyLightThemeToWindow(hwnd);
-    WCHAR path[MAX_PATH] = L"";
-    OPENFILENAMEW ofn = {0};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrInitialDir = g_szInitialDir;
-    ofn.lpstrFilter = L"All Files (*.*)\0*.*\0Text Files (*.txt)\0*.txt\0";
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_ENABLEHOOK;
-    ofn.lpfnHook = LightFileDialogHook;
-
-    if (GetOpenFileNameW(&ofn)) {
-        if (!LoadFileToEdit(hwnd, path)) {
-            MessageBoxW(hwnd, L"Failed to open file.", L"Error", MB_ICONERROR);
-            return FALSE;
-        }
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static BOOL PromptSaveAs(HWND hwnd) {
-    EnsureInitialDir();
-    ApplyLightThemeToWindow(hwnd);
-    WCHAR path[MAX_PATH] = L"";
-    WCHAR initDir[MAX_PATH] = L"";
-    lstrcpynW(initDir, g_szInitialDir, MAX_PATH);
-
-    if (g_szFilePath[0]) {
-        WCHAR fullPath[MAX_PATH] = L"";
-        if (GetFullPathNameW(g_szFilePath, MAX_PATH, fullPath, NULL) > 0) {
-            ExtractDirFromPath(fullPath, initDir, MAX_PATH);
-            WCHAR *base = fullPath;
-            for (WCHAR *p = fullPath; *p; p++) {
-                if (*p == L'\\' || *p == L'/') base = p + 1;
-            }
-            lstrcpynW(path, base, MAX_PATH);
-        } else {
-            lstrcpynW(path, g_szFilePath, MAX_PATH);
-        }
-    }
-
-    OPENFILENAMEW ofn = {0};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrInitialDir = initDir;
-    ofn.lpstrFilter = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
-    ofn.lpstrDefExt = L"txt";
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_ENABLEHOOK;
-    ofn.lpfnHook = LightFileDialogHook;
-
-    if (GetSaveFileNameW(&ofn)) {
-        if (!SaveEditToFile(hwnd, path)) {
-            MessageBoxW(hwnd, L"Failed to save file.", L"Error", MB_ICONERROR);
-            return FALSE;
-        }
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static BOOL SaveCurrentFile(HWND hwnd) {
-    if (g_szFilePath[0]) {
-        if (!SaveEditToFile(hwnd, g_szFilePath)) {
-            MessageBoxW(hwnd, L"Failed to save file.", L"Error", MB_ICONERROR);
-            return FALSE;
-        }
-        return TRUE;
-    }
-    return PromptSaveAs(hwnd);
-}
-
-static BOOL ConfirmDiscardChanges(HWND hwnd) {
-    if (!SendMessageW(g_hEdit, EM_GETMODIFY, 0, 0)) return TRUE;
-
-    int res = MessageBoxW(hwnd, L"Save changes before continuing?",
-                          L"Notepad", MB_YESNOCANCEL | MB_ICONQUESTION);
-    if (res == IDYES) {
-        return SaveCurrentFile(hwnd);
-    }
-    return (res == IDNO);
-}
-
-static void GoToLineCol(int targetLine1, int targetCol1) {
-    int lineCount = (int)SendMessageW(g_hEdit, EM_GETLINECOUNT, 0, 0);
-    if (lineCount < 1) return;
-
-    if (targetLine1 < 1) targetLine1 = 1;
-    if (targetLine1 > lineCount) targetLine1 = lineCount;
-
-    int lineIdx = targetLine1 - 1;
-    int lineStart = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)lineIdx, 0);
-    if (lineStart < 0) lineStart = 0;
-    int lineLen = (int)SendMessageW(g_hEdit, EM_LINELENGTH, (WPARAM)lineStart, 0);
-
-    int colIdx = (targetCol1 > 0) ? (targetCol1 - 1) : 0;
-    if (colIdx > lineLen) colIdx = lineLen;
-
-    int pos = lineStart + colIdx;
-    SendMessageW(g_hEdit, EM_SETSEL, (WPARAM)pos, (LPARAM)pos);
-    SendMessageW(g_hEdit, EM_SCROLLCARET, 0, 0);
-    SetFocus(g_hEdit);
-    UpdateStatusBar();
-}
-
-static void ParseLineColInput(LPCWSTR text, int *outLine, int *outCol) {
-    *outLine = 1;
-    *outCol = 1;
-
-    while (*text == L' ' || *text == L'\t') text++;
-    if (!*text) return;
-
-    int line = 0;
-    while (*text >= L'0' && *text <= L'9') {
-        line = line * 10 + (*text - L'0');
-        text++;
-    }
-    if (line < 1) line = 1;
-    *outLine = line;
-
-    while (*text == L' ' || *text == L'\t') text++;
-    if (*text == L':' || *text == L',') {
-        text++;
-        while (*text == L' ' || *text == L'\t') text++;
-        int col = 0;
-        while (*text >= L'0' && *text <= L'9') {
-            col = col * 10 + (*text - L'0');
-            text++;
-        }
-        if (col < 1) col = 1;
-        *outCol = col;
-    }
-}
-
-static void AppendDlgWord(BYTE **p, WORD v) {
-    *(WORD *)(*p) = v;
-    *p += sizeof(WORD);
-}
-
-static void AppendDlgStr(BYTE **p, LPCWSTR s) {
-    int len = lstrlenW(s) + 1;
-    memcpy(*p, s, (size_t)len * sizeof(WCHAR));
-    *p += (size_t)len * sizeof(WCHAR);
-}
-
-static void AlignDlgDword(BYTE **p) {
-    ULONG_PTR addr = (ULONG_PTR)(*p);
-    ULONG_PTR aligned = (addr + 3u) & ~3u;
-    *p = (BYTE *)aligned;
-}
-
-static INT_PTR CALLBACK GoToDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
-    (void)lParam;
-    switch (msg) {
-        case WM_INITDIALOG: {
-            DWORD selStart = 0;
-            SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&selStart, 0);
-            int line = (int)SendMessageW(g_hEdit, EM_LINEFROMCHAR, (WPARAM)selStart, 0) + 1;
-            int lineStart = (int)SendMessageW(g_hEdit, EM_LINEINDEX, (WPARAM)(line - 1), 0);
-            if (lineStart < 0) lineStart = 0;
-            int col = (int)selStart - lineStart + 1;
-            if (col < 1) col = 1;
-
-            WCHAR init[32];
-            wsprintfW(init, L"%d:%d", line, col);
-            SetDlgItemTextW(hDlg, IDC_GOTO_EDIT, init);
-            SendDlgItemMessageW(hDlg, IDC_GOTO_EDIT, EM_SETSEL, 0, -1);
-            SetFocus(GetDlgItem(hDlg, IDC_GOTO_EDIT));
-            return FALSE;
-        }
-        case WM_COMMAND:
-            switch (LOWORD(wParam)) {
-                case IDOK: {
-                    WCHAR buf[64] = L"";
-                    GetDlgItemTextW(hDlg, IDC_GOTO_EDIT, buf, 64);
-                    int line = 1, col = 1;
-                    ParseLineColInput(buf, &line, &col);
-                    GoToLineCol(line, col);
-                    EndDialog(hDlg, IDOK);
-                    return TRUE;
-                }
-                case IDCANCEL:
-                    EndDialog(hDlg, IDCANCEL);
-                    return TRUE;
-            }
-            break;
-    }
-    return FALSE;
-}
-
-static void ShowGoToDialog(HWND hwnd) {
-    BYTE buf[512] = {0};
-    BYTE *p = buf;
-
+static void show_goto(HWND w) {
+    BYTE buf[512] = {0}, *p = buf;
     DLGTEMPLATE *dt = (DLGTEMPLATE *)p;
     dt->style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_SETFONT;
-    dt->cdit = 4;
-    dt->x = 0; dt->y = 0; dt->cx = 175; dt->cy = 68;
-    p += sizeof(DLGTEMPLATE);
-
-    AppendDlgWord(&p, 0);
-    AppendDlgWord(&p, 0);
-    AppendDlgStr(&p, L"Go To Line:Column");
-    AppendDlgWord(&p, 9);
-    AppendDlgStr(&p, L"Segoe UI");
-
-    AlignDlgDword(&p);
-    DLGITEMTEMPLATE *it = (DLGITEMTEMPLATE *)p;
-    it->style = WS_CHILD | WS_VISIBLE | SS_LEFT;
-    it->x = 8; it->y = 8; it->cx = 159; it->cy = 12;
-    it->id = (WORD)-1;
-    p += sizeof(DLGITEMTEMPLATE);
-    AppendDlgWord(&p, 0xFFFF); AppendDlgWord(&p, 0x0082);
-    AppendDlgStr(&p, L"Line or Line:Column (e.g. 12 or 12:4):");
-    AppendDlgWord(&p, 0);
-
-    AlignDlgDword(&p);
-    it = (DLGITEMTEMPLATE *)p;
-    it->style = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL;
-    it->x = 8; it->y = 22; it->cx = 159; it->cy = 14;
-    it->id = IDC_GOTO_EDIT;
-    p += sizeof(DLGITEMTEMPLATE);
-    AppendDlgWord(&p, 0xFFFF); AppendDlgWord(&p, 0x0081);
-    AppendDlgStr(&p, L"");
-    AppendDlgWord(&p, 0);
-
-    AlignDlgDword(&p);
-    it = (DLGITEMTEMPLATE *)p;
-    it->style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON;
-    it->x = 64; it->y = 44; it->cx = 50; it->cy = 14;
-    it->id = IDOK;
-    p += sizeof(DLGITEMTEMPLATE);
-    AppendDlgWord(&p, 0xFFFF); AppendDlgWord(&p, 0x0080);
-    AppendDlgStr(&p, L"Go To");
-    AppendDlgWord(&p, 0);
-
-    AlignDlgDword(&p);
-    it = (DLGITEMTEMPLATE *)p;
-    it->style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON;
-    it->x = 118; it->y = 44; it->cx = 49; it->cy = 14;
-    it->id = IDCANCEL;
-    p += sizeof(DLGITEMTEMPLATE);
-    AppendDlgWord(&p, 0xFFFF); AppendDlgWord(&p, 0x0080);
-    AppendDlgStr(&p, L"Cancel");
-    AppendDlgWord(&p, 0);
-
-    DialogBoxIndirectParamW(GetModuleHandleW(NULL), (LPCDLGTEMPLATE)buf,
-                            hwnd, (DLGPROC)GoToDlgProc, 0);
-}
-
-static HMENU BuildMenu(void) {
-    HMENU hBar = CreateMenu();
-
-    HMENU hFile = CreatePopupMenu();
-    AppendMenuW(hFile, MF_STRING, IDM_FILE_NEW,    L"&New\tCtrl+N");
-    AppendMenuW(hFile, MF_STRING, IDM_FILE_OPEN,   L"&Open...\tCtrl+O");
-    AppendMenuW(hFile, MF_STRING, IDM_FILE_SAVE,   L"&Save\tCtrl+S");
-    AppendMenuW(hFile, MF_STRING, IDM_FILE_SAVEAS, L"Save &As...");
-    AppendMenuW(hFile, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hFile, MF_STRING, IDM_FILE_EXIT,   L"E&xit");
-
-    HMENU hEdit = CreatePopupMenu();
-    AppendMenuW(hEdit, MF_STRING, IDM_EDIT_UNDO,      L"&Undo\tCtrl+Z");
-    AppendMenuW(hEdit, MF_STRING, IDM_EDIT_REDO,      L"&Redo\tCtrl+Y");
-    AppendMenuW(hEdit, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hEdit, MF_STRING, IDM_EDIT_CUT,       L"Cu&t\tCtrl+X");
-    AppendMenuW(hEdit, MF_STRING, IDM_EDIT_COPY,      L"&Copy\tCtrl+C");
-    AppendMenuW(hEdit, MF_STRING, IDM_EDIT_PASTE,     L"&Paste\tCtrl+V");
-    AppendMenuW(hEdit, MF_STRING, IDM_EDIT_DELETE,    L"De&lete\tDel");
-    AppendMenuW(hEdit, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hEdit, MF_STRING, IDM_EDIT_SELECTALL, L"Select &All\tCtrl+A");
-    AppendMenuW(hEdit, MF_STRING, IDM_EDIT_GOTO,      L"&Go To Line:Column...\tCtrl+G");
-
-    HMENU hView = CreatePopupMenu();
-    AppendMenuW(hView, MF_STRING, IDM_VIEW_WORDWRAP,  L"&Word Wrap");
-    AppendMenuW(hView, MF_STRING, IDM_VIEW_STATUSBAR, L"&Status Bar");
-
-    AppendMenuW(hBar, MF_POPUP, (UINT_PTR)hFile, L"&File");
-    AppendMenuW(hBar, MF_POPUP, (UINT_PTR)hEdit, L"&Edit");
-    AppendMenuW(hBar, MF_POPUP, (UINT_PTR)hView, L"&View");
-    return hBar;
-}
-
-static HACCEL BuildAccelerators(void) {
-    ACCEL accels[] = {
-        { FCONTROL | FVIRTKEY, 'N', IDM_FILE_NEW },
-        { FCONTROL | FVIRTKEY, 'O', IDM_FILE_OPEN },
-        { FCONTROL | FVIRTKEY, 'S', IDM_FILE_SAVE },
-        { FCONTROL | FVIRTKEY, 'Z', IDM_EDIT_UNDO },
-        { FCONTROL | FVIRTKEY, 'Y', IDM_EDIT_REDO },
-        { FCONTROL | FVIRTKEY, 'X', IDM_EDIT_CUT },
-        { FCONTROL | FVIRTKEY, 'C', IDM_EDIT_COPY },
-        { FCONTROL | FVIRTKEY, 'V', IDM_EDIT_PASTE },
-        { FCONTROL | FVIRTKEY, 'A', IDM_EDIT_SELECTALL },
-        { FCONTROL | FVIRTKEY, 'G', IDM_EDIT_GOTO },
+    dt->cdit = 4; dt->cx = 175; dt->cy = 68; p += sizeof(*dt);
+    add_w(&p, 0); add_w(&p, 0); add_s(&p, L"Go To"); add_w(&p, 9); add_s(&p, L"Segoe UI");
+    struct { short x, y, cx, cy; WORD id, cls; LPCWSTR txt; } items[] = {
+        {8, 8, 159, 12, -1, 0x0082, L"Line[:Col]:"},
+        {8, 22, 159, 14, IDC_G, 0x0081, L""},
+        {64, 44, 50, 14, IDOK, 0x0080, L"Go To"},
+        {118, 44, 49, 14, IDCANCEL, 0x0080, L"Cancel"},
     };
-    return CreateAcceleratorTableW(accels, (int)(sizeof(accels) / sizeof(accels[0])));
-}
-
-static BOOL IsSamePathW(LPCWSTR a, LPCWSTR b) {
-    WCHAR fullA[MAX_PATH] = {0};
-    WCHAR fullB[MAX_PATH] = {0};
-    if (!a || !b || !a[0] || !b[0]) return FALSE;
-    if (GetFullPathNameW(a, MAX_PATH, fullA, NULL) == 0) return FALSE;
-    if (GetFullPathNameW(b, MAX_PATH, fullB, NULL) == 0) return FALSE;
-    return _wcsicmp(fullA, fullB) == 0;
-}
-
-static BOOL OpenFileFromCommandLine(HWND hwnd, LPCWSTR cmdLine) {
-    if (!cmdLine || !cmdLine[0]) return FALSE;
-
-    WCHAR selfPath[MAX_PATH] = {0};
-    GetModuleFileNameW(NULL, selfPath, MAX_PATH);
-
-    int argc = 0;
-    LPWSTR *argv = CommandLineToArgvW(cmdLine, &argc);
-    BOOL loaded = FALSE;
-
-    if (argv && argc > 0) {
-        for (int i = 0; i < argc; i++) {
-            LPCWSTR arg = argv[i];
-            if (!arg || !arg[0]) continue;
-            if (wcscmp(arg, L"--") == 0) continue;
-            if (arg[0] == L'-' || arg[0] == L'/') continue;
-            if (IsSamePathW(arg, selfPath)) continue;
-
-            if (LoadFileToEdit(hwnd, arg)) {
-                loaded = TRUE;
-                break;
-            }
-        }
+    for (int i = 0; i < 4; i++) {
+        p = (BYTE *)(((ULONG_PTR)p + 3) & ~3u);
+        DLGITEMTEMPLATE *it = (DLGITEMTEMPLATE *)p;
+        it->style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (i == 1 ? WS_BORDER | ES_AUTOHSCROLL : (i == 2 ? BS_DEFPUSHBUTTON : 0));
+        it->x = items[i].x; it->y = items[i].y; it->cx = items[i].cx; it->cy = items[i].cy; it->id = items[i].id;
+        p += sizeof(*it); add_w(&p, 0xFFFF); add_w(&p, items[i].cls); add_s(&p, items[i].txt); add_w(&p, 0);
     }
-
-    if (argv) LocalFree(argv);
-    return loaded;
+    DialogBoxIndirectParamW(GetModuleHandleW(0), (LPCDLGTEMPLATE)buf, w, goto_proc, 0);
 }
 
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
+static LRESULT CALLBACK wnd_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
         case WM_CREATE: {
-            EnsureInitialDir();
-
-            INITCOMMONCONTROLSEX icc;
-            icc.dwSize = sizeof(icc);
-            icc.dwICC = ICC_BAR_CLASSES;
-            InitCommonControlsEx(&icc);
-
-            SetMenu(hwnd, BuildMenu());
-
-            DWORD editStyle = WS_CHILD | WS_VISIBLE | WS_VSCROLL |
-                              ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL;
-            if (!g_bWordWrap) {
-                editStyle |= WS_HSCROLL | ES_AUTOHSCROLL;
-            }
-
-            g_hEdit = CreateWindowExW(
-                WS_EX_CLIENTEDGE, L"EDIT", L"",
-                editStyle,
-                0, 0, 0, 0,
-                hwnd, (HMENU)IDC_EDIT, GetModuleHandleW(NULL), NULL
-            );
-            if (g_hEdit) {
-                g_origEditProc = (WNDPROC)SetWindowLongPtrW(g_hEdit, GWLP_WNDPROC, (LONG_PTR)EditSubclassProc);
-            }
-
-            g_hStatus = CreateWindowExW(
-                0, STATUSCLASSNAMEW, NULL,
-                WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-                0, 0, 0, 0,
-                hwnd, (HMENU)IDC_STATUS, GetModuleHandleW(NULL), NULL
-            );
-
-            g_hFont = CreateFontW(
-                -16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas"
-            );
-            if (g_hFont) {
-                SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-            }
-
-            ApplyLightThemeRecursive(hwnd);
-            ResetHistoryToCurrentEdit();
-            SyncMenuState(hwnd);
-            UpdateStatusBar();
-            SetAppTitle(hwnd);
-
-            CREATESTRUCTW *cs = (CREATESTRUCTW *)lParam;
-            if (cs && cs->lpCreateParams) {
-                OpenFileFromCommandLine(hwnd, (LPCWSTR)cs->lpCreateParams);
+            hMain = w;
+            INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_BAR_CLASSES}; InitCommonControlsEx(&icc);
+            HMENU bar = CreateMenu(), f = CreatePopupMenu(), e = CreatePopupMenu(), v = CreatePopupMenu();
+            AppendMenuW(f, 0, IDM_NEW, L"&New\tCtrl+N"); AppendMenuW(f, 0, IDM_OPEN, L"&Open...\tCtrl+O");
+            AppendMenuW(f, 0, IDM_SAVE, L"&Save\tCtrl+S"); AppendMenuW(f, 0, IDM_SAVEAS, L"Save &As...");
+            AppendMenuW(f, MF_SEPARATOR, 0, 0); AppendMenuW(f, 0, IDM_EXIT, L"E&xit");
+            AppendMenuW(e, 0, IDM_UNDO, L"&Undo\tCtrl+Z"); AppendMenuW(e, 0, IDM_REDO, L"&Redo\tCtrl+Y");
+            AppendMenuW(e, MF_SEPARATOR, 0, 0);
+            AppendMenuW(e, 0, IDM_CUT, L"Cu&t\tCtrl+X"); AppendMenuW(e, 0, IDM_COPY, L"&Copy\tCtrl+C");
+            AppendMenuW(e, 0, IDM_PASTE, L"&Paste\tCtrl+V"); AppendMenuW(e, 0, IDM_DEL, L"De&lete\tDel");
+            AppendMenuW(e, MF_SEPARATOR, 0, 0);
+            AppendMenuW(e, 0, IDM_FIND, L"&Find...\tCtrl+F");
+            AppendMenuW(e, 0, IDM_FINDPREV, L"Find &Prev\tShift+F3");
+            AppendMenuW(e, 0, IDM_FINDNEXT, L"Find &Next\tF3");
+            AppendMenuW(e, 0, IDM_REPLACE, L"&Replace...\tCtrl+H");
+            AppendMenuW(e, MF_SEPARATOR, 0, 0);
+            AppendMenuW(e, 0, IDM_ALL, L"Select &All\tCtrl+A"); AppendMenuW(e, 0, IDM_GOTO, L"&Go To...\tCtrl+G");
+            AppendMenuW(v, 0, IDM_WW, L"&Word Wrap"); AppendMenuW(v, 0, IDM_SB, L"&Status Bar");
+            AppendMenuW(bar, MF_POPUP, (UINT_PTR)f, L"&File"); AppendMenuW(bar, MF_POPUP, (UINT_PTR)e, L"&Edit");
+            AppendMenuW(bar, MF_POPUP, (UINT_PTR)v, L"&View");
+            SetMenu(w, bar);
+            hS = CreateWindowExW(0, STATUSCLASSNAMEW, 0, WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0, w, (HMENU)IDC_S, GetModuleHandleW(0), 0);
+            hF = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+            mk_edit(w, 0); snap_now(&cur); sync_menu(w); upd_sb(); upd_title(w);
+            LPCWSTR cl = ((CREATESTRUCTW *)lp)->lpCreateParams;
+            if (cl && *cl) {
+                WCHAR self[MAX_PATH]; GetModuleFileNameW(0, self, MAX_PATH);
+                int argc = 0; LPWSTR *argv = CommandLineToArgvW(cl, &argc);
+                for (int i = 0; i < argc; i++)
+                    if (argv[i][0] && argv[i][0] != '-' && argv[i][0] != '/' && _wcsicmp(argv[i], self) && load_file(w, argv[i])) break;
+                LocalFree(argv);
             }
             return 0;
         }
-
-        case WM_SIZE: {
-            int w = LOWORD(lParam);
-            int h = HIWORD(lParam);
-            LayoutControls(hwnd, w, h);
-            return 0;
-        }
-
-        case WM_SETFOCUS:
-            if (g_hEdit) SetFocus(g_hEdit);
-            return 0;
-
+        case WM_SIZE: layout(w, LOWORD(lp), HIWORD(lp)); return 0;
+        case WM_SETFOCUS: SetFocus(hE); return 0;
         case WM_COMMAND:
-            switch (LOWORD(wParam)) {
-                case IDC_EDIT:
-                    if (HIWORD(wParam) == EN_CHANGE) {
-                        RecordEditChange(hwnd);
-                        SetAppTitle(hwnd);
-                        UpdateStatusBar();
-                    }
+            if (LOWORD(wp) == IDC_E && HIWORD(wp) == EN_CHANGE) { rec_edit(w); upd_title(w); upd_sb(); return 0; }
+            switch (LOWORD(wp)) {
+                case IDM_NEW: if (confirm_save(w)) { bHist = 1; SetWindowTextW(hE, L""); SendMessageW(hE, EM_SETMODIFY, 0, 0); bHist = 0; *path = 0; clear_snaps(uS, &uC); clear_snaps(rS, &rC); snap_now(&cur); upd_title(w); upd_sb(); sync_menu(w); } break;
+                case IDM_OPEN: if (confirm_save(w)) dlg_file(w, 0); break;
+                case IDM_SAVE: *path ? save_file(w, path) : dlg_file(w, 1); break;
+                case IDM_SAVEAS: dlg_file(w, 1); break;
+                case IDM_EXIT: SendMessageW(w, WM_CLOSE, 0, 0); break;
+                case IDM_UNDO: hist_step(w, uS, &uC, rS, &rC, uC > 1 || *path); break;
+                case IDM_REDO: hist_step(w, rS, &rC, uS, &uC, 1); break;
+                case IDM_CUT: SendMessageW(hE, WM_CUT, 0, 0); break;
+                case IDM_COPY: SendMessageW(hE, WM_COPY, 0, 0); break;
+                case IDM_PASTE: SendMessageW(hE, WM_PASTE, 0, 0); break;
+                case IDM_DEL: SendMessageW(hE, WM_CLEAR, 0, 0); break;
+                case IDM_FIND: open_find_replace(w, 0); break;
+                case IDM_FINDPREV:
+                    if (*find_buf) do_find(w, find_flags & ~FR_DOWN);
+                    else open_find_replace(w, 0);
                     break;
-
-                case IDM_FILE_NEW:
-                    if (ConfirmDiscardChanges(hwnd)) {
-                        g_bApplyingHistory = TRUE;
-                        SetWindowTextW(g_hEdit, L"");
-                        SendMessageW(g_hEdit, EM_SETMODIFY, FALSE, 0);
-                        g_bApplyingHistory = FALSE;
-                        g_szFilePath[0] = L'\0';
-                        ResetHistoryToCurrentEdit();
-                        SetAppTitle(hwnd);
-                        UpdateStatusBar();
-                        SyncMenuState(hwnd);
-                    }
+                case IDM_FINDNEXT:
+                    if (*find_buf) do_find(w, find_flags | FR_DOWN);
+                    else open_find_replace(w, 0);
                     break;
-                case IDM_FILE_OPEN:
-                    if (ConfirmDiscardChanges(hwnd)) {
-                        PromptOpen(hwnd);
-                    }
-                    break;
-                case IDM_FILE_SAVE:
-                    SaveCurrentFile(hwnd);
-                    break;
-                case IDM_FILE_SAVEAS:
-                    PromptSaveAs(hwnd);
-                    break;
-                case IDM_FILE_EXIT:
-                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
-                    break;
-
-                case IDM_EDIT_UNDO:
-                    PerformUndo(hwnd);
-                    break;
-                case IDM_EDIT_REDO:
-                    PerformRedo(hwnd);
-                    break;
-                case IDM_EDIT_CUT:
-                    SendMessageW(g_hEdit, WM_CUT, 0, 0);
-                    break;
-                case IDM_EDIT_COPY:
-                    SendMessageW(g_hEdit, WM_COPY, 0, 0);
-                    break;
-                case IDM_EDIT_PASTE:
-                    SendMessageW(g_hEdit, WM_PASTE, 0, 0);
-                    break;
-                case IDM_EDIT_DELETE:
-                    SendMessageW(g_hEdit, WM_CLEAR, 0, 0);
-                    break;
-                case IDM_EDIT_SELECTALL:
-                    SendMessageW(g_hEdit, EM_SETSEL, 0, -1);
-                    UpdateStatusBar();
-                    break;
-                case IDM_EDIT_GOTO:
-                    ShowGoToDialog(hwnd);
-                    break;
-
-                case IDM_VIEW_WORDWRAP:
-                    g_bWordWrap = !g_bWordWrap;
-                    RecreateEditControl(hwnd, g_bWordWrap);
-                    SyncMenuState(hwnd);
-                    break;
-
-                case IDM_VIEW_STATUSBAR: {
-                    g_bShowStatus = !g_bShowStatus;
-                    SyncMenuState(hwnd);
-                    RECT rc = {0};
-                    GetClientRect(hwnd, &rc);
-                    LayoutControls(hwnd, rc.right - rc.left, rc.bottom - rc.top);
-                    UpdateStatusBar();
-                    break;
-                }
+                case IDM_REPLACE: open_find_replace(w, 1); break;
+                case IDM_ALL: SendMessageW(hE, EM_SETSEL, 0, -1); upd_sb(); break;
+                case IDM_GOTO: show_goto(w); break;
+                case IDM_WW: bW = !bW; mk_edit(w, bW); sync_menu(w); break;
+                case IDM_SB: { bS = !bS; sync_menu(w); RECT r; GetClientRect(w, &r); layout(w, r.right, r.bottom); upd_sb(); break; }
             }
             return 0;
-
-        case WM_CLOSE:
-            if (!ConfirmDiscardChanges(hwnd)) return 0;
-            DestroyWindow(hwnd);
-            return 0;
-
-        case WM_DESTROY:
-            ClearSnapshotArray(g_undoStack, &g_undoCount);
-            ClearSnapshotArray(g_redoStack, &g_redoCount);
-            FreeSnapshot(&g_currentSnap);
-            if (g_hFont) DeleteObject(g_hFont);
-            PostQuitMessage(0);
-            return 0;
+        case WM_CLOSE: if (confirm_save(w)) DestroyWindow(w); return 0;
+        case WM_DESTROY: clear_snaps(uS, &uC); clear_snaps(rS, &rC); free_snap(&cur); if (hF) DeleteObject(hF); PostQuitMessage(0); return 0;
     }
-
-    LRESULT res = DefWindowProcW(hwnd, msg, wParam, lParam);
-    if (msg == WM_LBUTTONUP || msg == WM_KEYUP) {
-        UpdateStatusBar();
-    }
-    return res;
+    LRESULT r = DefWindowProcW(w, m, wp, lp);
+    if (m == WM_LBUTTONUP || m == WM_KEYUP) upd_sb();
+    return r;
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
-    (void)hPrev;
-    EnsureInitialDir();
-
-    WNDCLASSEXW wc = {0};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = hInst;
-    wc.hCursor = LoadCursorW(NULL, IDC_IBEAM);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = L"MinNotepadClass";
-
-    if (!RegisterClassExW(&wc)) return 1;
-
-    HWND hwnd = CreateWindowExW(
-        0, wc.lpszClassName, L"Notepad",
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 800, 600,
-        NULL, NULL, hInst, (LPVOID)lpCmd
-    );
-    if (!hwnd) return 1;
-
-    ShowWindow(hwnd, nShow);
-    UpdateWindow(hwnd);
-
-    HACCEL hAccel = BuildAccelerators();
-
-    MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (!hAccel || !TranslateAcceleratorW(hwnd, hAccel, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+int WINAPI wWinMain(HINSTANCE hI, HINSTANCE hP, LPWSTR cmd, int nS) {
+    (void)hP;
+    WNDCLASSEXW wc = {sizeof(wc), 0, wnd_proc, 0, 0, hI, 0, LoadCursorW(0, IDC_IBEAM), (HBRUSH)(COLOR_WINDOW + 1), 0, L"MinNotepad", 0};
+    RegisterClassExW(&wc);
+    HWND w = CreateWindowExW(0, L"MinNotepad", L"Notepad", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, 0, 0, hI, cmd);
+    ShowWindow(w, nS); UpdateWindow(w);
+    ACCEL ac[] = {
+        {FCONTROL|FVIRTKEY,'N',IDM_NEW},
+        {FCONTROL|FVIRTKEY,'O',IDM_OPEN},
+        {FCONTROL|FVIRTKEY,'S',IDM_SAVE},
+        {FCONTROL|FVIRTKEY,'Z',IDM_UNDO},
+        {FCONTROL|FVIRTKEY,'Y',IDM_REDO},
+        {FCONTROL|FVIRTKEY,'X',IDM_CUT},
+        {FCONTROL|FVIRTKEY,'C',IDM_COPY},
+        {FCONTROL|FVIRTKEY,'V',IDM_PASTE},
+        {FCONTROL|FVIRTKEY,'F',IDM_FIND},
+        {FSHIFT|FVIRTKEY,VK_F3,IDM_FINDPREV},
+        {FVIRTKEY,VK_F3,IDM_FINDNEXT},
+        {FCONTROL|FVIRTKEY,'H',IDM_REPLACE},
+        {FCONTROL|FVIRTKEY,'A',IDM_ALL},
+        {FCONTROL|FVIRTKEY,'G',IDM_GOTO}
+    };
+    HACCEL ha = CreateAcceleratorTableW(ac, 14);
+    MSG m;
+    while (GetMessageW(&m, 0, 0, 0) > 0) {
+        if (hFindDlg && IsDialogMessageW(hFindDlg, &m)) continue;
+        if (!ha || !TranslateAcceleratorW(w, ha, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
     }
-
-    if (hAccel) DestroyAcceleratorTable(hAccel);
-    return (int)msg.wParam;
+    if (ha) DestroyAcceleratorTable(ha);
+    return (int)m.wParam;
 }
-
-#if defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR)
-int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
-    (void)lpCmd;
-    return wWinMain(hInst, hPrev, GetCommandLineW(), nShow);
+int WINAPI WinMain(HINSTANCE hI, HINSTANCE hP, LPSTR cmd, int nS) {
+    (void)cmd; return wWinMain(hI, hP, GetCommandLineW(), nS);
 }
-#endif
