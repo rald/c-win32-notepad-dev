@@ -37,12 +37,13 @@
 #define IDM_FINDPREV 2012
 #define IDM_SB 3003
 #define IDM_WW 3004
+#define IDM_OVR 3005
 #define CAP 256
 
 typedef struct { WCHAR *t; DWORD a, b; } Snap;
 static HWND hE, hS, hFindDlg, hMain;
 static HFONT hF;
-static BOOL bS = 1, bW, bHist, bFrReplace, bOvr;
+static BOOL bS = 1, bW, bOvr, bHist, bFrReplace;
 static WCHAR path[MAX_PATH], dir[MAX_PATH];
 static WCHAR find_buf[256], rep_buf[256];
 static DWORD find_flags = FR_DOWN;
@@ -85,14 +86,6 @@ static void upd_sb(void) {
     SendMessageW(hS, SB_SETTEXTW, 1, (LPARAM)(bOvr ? L"OVR" : L"INS"));
 }
 
-static void upd_sb_parts(HWND w) {
-    if (!hS) return;
-    RECT r; GetClientRect(w, &r);
-    int parts[2] = { r.right - 72 > 120 ? r.right - 72 : -1, -1 };
-    if (parts[0] != -1) SendMessageW(hS, SB_SETPARTS, 2, (LPARAM)parts);
-    else SendMessageW(hS, SB_SETPARTS, 1, (LPARAM)parts);
-}
-
 static void upd_title(HWND w) {
     WCHAR t[MAX_PATH + 32];
     wsprintfW(t, L"%s%s - Notepad", SendMessageW(hE, EM_GETMODIFY, 0, 0) ? L"*" : L"", *path ? path : L"Untitled");
@@ -103,49 +96,59 @@ static void sync_menu(HWND w) {
     HMENU m = GetMenu(w); if (!m) return;
     CheckMenuItem(m, IDM_SB, bS ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(m, IDM_WW, bW ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(m, IDM_OVR, bOvr ? MF_CHECKED : MF_UNCHECKED);
     EnableMenuItem(m, IDM_UNDO, uC ? MF_ENABLED : MF_GRAYED);
     EnableMenuItem(m, IDM_REDO, rC ? MF_ENABLED : MF_GRAYED);
 }
 
 static void layout(HWND w, int cw, int ch) {
+    (void)w;
     int sh = 0;
     if (hS && bS) {
         RECT r; ShowWindow(hS, SW_SHOW); SendMessageW(hS, WM_SIZE, 0, 0);
-        upd_sb_parts(w);
+        int parts[2] = {cw - 64 > 80 ? cw - 64 : 80, -1};
+        SendMessageW(hS, SB_SETPARTS, 2, (LPARAM)parts);
         GetWindowRect(hS, &r); sh = r.bottom - r.top;
     } else if (hS) ShowWindow(hS, SW_HIDE);
     if (hE) MoveWindow(hE, 0, 0, cw, ch > sh ? ch - sh : 0, 1);
 }
 
+static void toggle_ovr(void) {
+    bOvr = !bOvr;
+    sync_menu(hMain);
+    upd_sb();
+}
+
 static LRESULT CALLBACK edit_proc(HWND e, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_KEYDOWN && wp == VK_INSERT && !(GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_CONTROL) & 0x8000)) {
-        bOvr = !bOvr;
-        upd_sb();
+        toggle_ovr();
         return 0;
     }
-    if (m == WM_CHAR && bOvr && wp >= 32 && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+    if (m == WM_CHAR && bOvr && wp >= L' ') {
         DWORD a = 0, b = 0;
         SendMessageW(e, EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
-        BOOL sel_next = 0;
         if (a == b) {
-            int n = GetWindowTextLengthW(e);
-            if ((int)a < n) {
-                int ln = SendMessageW(e, EM_LINEFROMCHAR, a, 0);
-                int le = SendMessageW(e, EM_LINEINDEX, ln, 0) + SendMessageW(e, EM_LINELENGTH, a, 0);
-                if ((int)a < le) sel_next = 1;
+            int ln = SendMessageW(e, EM_LINEFROMCHAR, a, 0);
+            int ls = SendMessageW(e, EM_LINEINDEX, ln, 0);
+            int ll = SendMessageW(e, EM_LINELENGTH, a, 0);
+            int le = (ls < 0 ? 0 : ls) + ll;
+            if ((int)a < le) {
+                int end = (int)a + 1;
+                if (end < le) {
+                    int tlen = GetWindowTextLengthW(e);
+                    if (end < tlen) {
+                        WCHAR *txt = get_edit_text(0);
+                        if (txt && txt[a] == L'\r' && txt[a + 1] == L'\n') end = (int)a;
+                        free_p(txt);
+                    }
+                }
+                SendMessageW(e, EM_SETSEL, a, end);
             }
         }
-        SendMessageW(e, WM_SETREDRAW, 0, 0);
-        if (sel_next) SendMessageW(e, EM_SETSEL, a, a + 1);
-        LRESULT r = CallWindowProcW(origE, e, m, wp, lp);
-        SendMessageW(e, WM_SETREDRAW, 1, 0);
-        InvalidateRect(e, 0, 0);
-        upd_sb();
-        return r;
     }
     LRESULT r = CallWindowProcW(origE, e, m, wp, lp);
-    if (m == WM_LBUTTONUP || m == WM_LBUTTONDOWN || m == WM_KEYDOWN ||
-        m == WM_KEYUP || m == EM_SETSEL || m == EM_REPLACESEL ||
+    if (m == WM_LBUTTONUP || m == WM_LBUTTONDOWN || m == WM_MOUSEMOVE || m == WM_KEYDOWN ||
+        m == WM_KEYUP || m == WM_CHAR || m == EM_SETSEL || m == EM_REPLACESEL ||
         m == WM_PASTE || m == WM_CUT || m == WM_CLEAR || m == WM_SETTEXT) upd_sb();
     return r;
 }
@@ -596,6 +599,7 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             AppendMenuW(e, MF_SEPARATOR, 0, 0);
             AppendMenuW(e, 0, IDM_ALL, L"Select &All\tCtrl+A"); AppendMenuW(e, 0, IDM_GOTO, L"&Go To...\tCtrl+G");
             AppendMenuW(v, 0, IDM_WW, L"&Word Wrap"); AppendMenuW(v, 0, IDM_SB, L"&Status Bar");
+            AppendMenuW(v, 0, IDM_OVR, L"&Overwrite Mode\tIns");
             AppendMenuW(bar, MF_POPUP, (UINT_PTR)f, L"&File"); AppendMenuW(bar, MF_POPUP, (UINT_PTR)e, L"&Edit");
             AppendMenuW(bar, MF_POPUP, (UINT_PTR)v, L"&View");
             SetMenu(w, bar);
@@ -642,6 +646,7 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 case IDM_GOTO: show_goto(w); break;
                 case IDM_WW: bW = !bW; mk_edit(w, bW); sync_menu(w); break;
                 case IDM_SB: { bS = !bS; sync_menu(w); RECT r; GetClientRect(w, &r); layout(w, r.right, r.bottom); upd_sb(); break; }
+                case IDM_OVR: toggle_ovr(); break;
             }
             return 0;
         case WM_CLOSE: if (confirm_save(w)) DestroyWindow(w); return 0;
